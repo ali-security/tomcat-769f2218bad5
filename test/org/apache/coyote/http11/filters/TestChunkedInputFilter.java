@@ -473,7 +473,13 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
         client.connect();
         client.processRequest();
         // Expected to fail because of invalid trailer header name
-        Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+        if (swallowException) {
+            // The container must report the failed read even if the application swallows the exception
+            Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+        } else {
+            // The exception thrown by the application is reported by StandardWrapperValve
+            Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+        }
     }
 
     @Test
@@ -520,7 +526,13 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
         client.connect();
         client.processRequest();
         // Expected to fail because of control character in trailer header value
-        Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+        if (swallowException) {
+            // The container must report the failed read even if the application swallows the exception
+            Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+        } else {
+            // The exception thrown by the application is reported by StandardWrapperValve
+            Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+        }
     }
 
     private static class SwallowBodyServlet extends HttpServlet {

@@ -201,6 +201,22 @@ public class TestHttp2Limits extends Http2TestBase {
 
 
     @Test
+    public void testHeaderLimits1x12kin10kChunksThenNewRequest() throws Exception {
+        // The limit is exceeded in the HEADERS frame that starts the header
+        // block. The stream is reset at the end of that frame but the rest of
+        // the header block must still be processed so the connection remains
+        // usable.
+        doTestHeaderLimits(1, 12*1024, 10*1024, FailureMode.STREAM_RESET);
+
+        output.clearTrace();
+        sendSimpleGetRequest(5);
+        parser.readFrame(true);
+        parser.readFrame(true);
+        Assert.assertEquals(getSimpleResponseTrace(5), output.getTrace());
+    }
+
+
+    @Test
     public void testHeaderLimits1x32k() throws Exception {
         // Bug 60232
         doTestHeaderLimits(1, 32*1024, FailureMode.CONNECTION_RESET);
@@ -213,7 +229,7 @@ public class TestHttp2Limits extends Http2TestBase {
         // 500ms per frame write delay to give server a chance to process the
         // stream reset and the connection reset before the request is fully
         // sent.
-        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.CONNECTION_RESET);
+        doTestHeaderLimits(1, 32*1024, 1024, 500, FailureMode.STREAM_RESET_THEN_CONNECTION_RESET);
     }
 
 
@@ -235,6 +251,46 @@ public class TestHttp2Limits extends Http2TestBase {
     public void testHeaderLimits10x512k() throws Exception {
         // Bug 60232
         doTestHeaderLimits(10, 512*1024, FailureMode.CONNECTION_RESET);
+    }
+
+
+    @Test
+    public void testHeaderLimits1x12kThenConnectionTimeout() throws Exception {
+        // A stream that is reset because the headers exceed the limits must
+        // not be mis-counted as an active stream. If it is, the connection
+        // uses an infinite timeout and is never closed once it is idle.
+        List<String[]> customHeaders = new ArrayList<>();
+        StringBuilder headerValue = new StringBuilder(12 * 1024);
+        // Does not need to be secure
+        Random r = new Random();
+        for (int i = 0; i < 12 * 1024; i++) {
+            // Random lower case characters
+            headerValue.append((char) ('a' + r.nextInt(26)));
+        }
+        customHeaders.add(new String[] { "X-TomcatTest", headerValue.toString() });
+
+        // Reduce the keep-alive timeout so the test completes sooner
+        enableHttp2(200, false, 10000, 10000, 5000, 5000, 5000);
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(200 + (int) (headerValue.length() * 1.2));
+        populateHeadersPayload(headersPayload, customHeaders, "/simple");
+        populateFrameHeader(frameHeader, 0, headersPayload.limit(), headersPayload.limit(), 3);
+        writeFrame(frameHeader, headersPayload);
+
+        // Expect a stream reset
+        parser.readFrame(true);
+        Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+        output.clearTrace();
+
+        // No streams are active so the connection should be closed once the
+        // keep-alive timeout expires - should receive GoAway frame
+        handleGoAwayResponse(1, Http2Error.NO_ERROR);
     }
 
 
@@ -331,6 +387,21 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertNull(e);
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            // Expect a stream reset
+            // On some platform / Connector combinations the TCP connection close
+            // will be processed before the client gets a chance to read the
+            // connection close frame which will trigger an
+            // IOException when we try to read the frame.
+            try {
+                parser.readFrame(true);
+                Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+                output.clearTrace();
+            } catch (IOException ioe) {
+                // Expected on some platforms
+            }
+        }
+            //$FALL-THROUGH$
         case CONNECTION_RESET: {
             // This message uses i18n and needs to be used in a regular
             // expression (since we don't know the connection ID). Generate the
@@ -586,6 +657,10 @@ public class TestHttp2Limits extends Http2TestBase {
             Assert.assertEquals("3-RST-[11]\n", output.getTrace());
             break;
         }
+        case STREAM_RESET_THEN_CONNECTION_RESET: {
+            Assert.fail("Not used");
+            break;
+        }
         case CONNECTION_RESET: {
             // NIO2 can sometimes send window updates depending timing
             skipWindowSizeFrames();
@@ -608,7 +683,7 @@ public class TestHttp2Limits extends Http2TestBase {
         NONE,
         STREAM_RESET,
         CONNECTION_RESET,
-
+        STREAM_RESET_THEN_CONNECTION_RESET,
     }
 
 
